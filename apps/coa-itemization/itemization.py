@@ -46,6 +46,8 @@ DAMAGE_AURAS = frozenset((3, 43, 53, 89))
 TRIGGER_EFFECTS = frozenset((32, 64))
 EFFECT_TRIGGER_SPELL_WITH_VALUE = 142
 MYTHIC_LEVEL = re.compile(r'@Mythic (\d+)')
+TOOLTIP_COOLDOWN = re.compile(r'once every (\d+(?:\.\d+)?) ?(sec|min)|\((\d+(?:\.\d+)?) ?sec\.? internal cooldown\)',
+                              re.IGNORECASE)
 STUB_STAT_VALUE = 2
 SPELL_POWER_STAT = 45
 INVENTORY_MAIN_HAND = 21
@@ -76,6 +78,8 @@ ALWAYS_PROCS = 100
 OTHERS_ONLY_TARGETS = frozenset((21,))
 SINGLE_HASTE_STATS = frozenset((28, 29, 30))
 EFFECT_APPLY_AURA = 6
+EFFECT_ENERGIZE = 30
+MIN_PROC_EFFECT_POINTS = 0.05
 AURA_MOD_DAMAGE_DONE = 13
 AURA_MOD_STAT = 29
 AURA_MOD_INCREASE_HEALTH = 34
@@ -99,6 +103,8 @@ AURA_SCHOOL_ABSORB = 69
 EFFECT_SCHOOL_DAMAGE = 2
 PHYSICAL_SCHOOL = 1
 POWER_MANA = 0
+POWER_RAGE = 1
+RAGE_UNITS = 10
 MAGIC_SCHOOLS = 126
 ALL_STATS = -1
 STAT_AURA_STATS = {0: 4, 1: 3, 2: 7, 3: 5, 4: 6}
@@ -273,6 +279,9 @@ class Weights:
     stat_count_budget: dict = dataclasses.field(default_factory=dict)
     stat_count_exempt: frozenset = frozenset()
     effect_text_costs: tuple = ()
+    effect_item_costs: dict = field(default_factory=dict)
+    rage_weight: float = 0.0
+    proc_rage_overrides: dict = field(default_factory=dict)
     stat_count_skip_use_slots: frozenset = frozenset()
     on_use_min_category_cooldown: float = 0.0
     on_use_costs: dict = field(default_factory=dict)
@@ -372,6 +381,9 @@ class Weights:
         loaded.effect_text_costs = tuple((entry['text'].lower(), float(entry['points']),
                                           frozenset(entry.get('inventory_types', ())))
                                          for entry in data.get('effect_text_costs', ()))
+        loaded.rage_weight = float(data.get('rage_weight', 0.0))
+        loaded.proc_rage_overrides = {name: float(rage) for name, rage in data.get('proc_rage_overrides', {}).items()}
+        loaded.effect_item_costs = {name: float(points) for name, points in data.get('effect_item_costs', {}).items()}
         loaded.enemy_stat_debuff_factor = float(data.get('enemy_stat_debuff_factor', 1.0))
         loaded.rank_bonuses = {entry['item']: {int(stat): float(points) for stat, points in entry['stats'].items()}
                                for entry in data.get('rank_bonuses', ())}
@@ -448,7 +460,7 @@ class Weights:
         return max(shares)
 
 
-STAT_PROC_OVERRIDE_KEYS = ('ppm', 'chance_factor', 'uptime', 'factor', 'points')
+STAT_PROC_OVERRIDE_KEYS = ('ppm', 'chance_factor', 'uptime', 'factor', 'points', 'ascension_attack_power')
 
 
 def stat_proc_overrides(entries):
@@ -1398,16 +1410,20 @@ def aura_stats(spells, spell, others_mana_factor=1.0, others_factor=1.0, single_
     return tuple(totals.items())
 
 
-def stat_buffs(spells, spell, depth=0):
+def stat_buffs(spells, spell, depth=0, single_stat_auras=SINGLE_STAT_AURAS):
     if depth > MAX_TRIGGER_DEPTH:
         return ()
-    if aura_stats(spells, spell):
+    if aura_stats(spells, spell, single_stat_auras=single_stat_auras):
         return (spell,)
     buffs = ()
     for effect, aura, trigger in spells.effects(spell):
         if trigger and (effect in TRIGGER_EFFECTS or aura in TRIGGER_AURAS) and trigger != spell:
-            buffs += stat_buffs(spells, trigger, depth + 1)
+            buffs += stat_buffs(spells, trigger, depth + 1, single_stat_auras)
     return buffs
+
+
+def ascension_attack_power(weights, spell):
+    return bool(weights.stat_proc_overrides.get(spell, {}).get('ascension_attack_power'))
 
 
 def weapon_speed(item, weights):
@@ -1468,6 +1484,8 @@ def stat_procs(item, spells, durations, spell_procs, weights):
 
     def effects(spell, depth=0):
         buffs = stat_buffs(spells, spell, depth)
+        buffs += tuple(buff for buff in stat_buffs(spells, spell, depth, ON_USE_STAT_AURAS)
+                       if buff not in buffs and ascension_attack_power(weights, buff))
         debuffs = proc_debuffs(spells, spell, weights, depth) if debuff_stat else ()
         return buffs + tuple(debuff for debuff in debuffs if debuff not in buffs)
 
@@ -1487,7 +1505,9 @@ def stat_procs(item, spells, durations, spell_procs, weights):
             chance *= manual.get('chance_factor', 1.0)
             duration = durations.get(spells.duration_index(buff), 0) / 1000.0
             buff_stats = aura_stats(spells, buff, weights.others_mana_factor, weights.others_only_factor,
-                                    weights.single_school_factor)
+                                    weights.single_school_factor,
+                                    single_stat_auras=ON_USE_STAT_AURAS if ascension_attack_power(weights, buff)
+                                    else SINGLE_STAT_AURAS)
             stats = tuple((stat, value) for stat, value in buff_stats
                           if stat in weights.stats and not (on_hit and caster_weapon and stat in SPELL_POWER_STATS))
             if not stats and debuff_stat:
@@ -1509,6 +1529,61 @@ def stat_procs(item, spells, durations, spell_procs, weights):
 def proc_stat_factor(proc, stat, weights):
     single_haste = weights.single_haste_factor if proc.short and stat in SINGLE_HASTE_STATS else 1.0
     return proc.uptime * proc.factor * single_haste
+
+
+def proc_effect_parts(spells, durations, spell, weights, depth=0):
+    if depth > MAX_TRIGGER_DEPTH:
+        return 0.0, 0.0, ()
+    mana, rage, resistances = 0.0, 0.0, ()
+    for (effect, aura, trigger), (amount, misc, target) in zip(spells.effects(spell), spells.amounts(spell)):
+        friendly_gain = amount > 0 and target in FRIENDLY_TARGETS
+        if effect == EFFECT_APPLY_AURA and aura == AURA_MOD_RESISTANCE and friendly_gain and misc & MAGIC_SCHOOLS:
+            resistances += ((weights.on_use_resistance_weight * amount, spell_duration(spells, durations, spell)),)
+        if effect == EFFECT_ENERGIZE and friendly_gain and misc == POWER_MANA:
+            mana += weights.stats.get(0, 0.0) * amount
+        if effect == EFFECT_ENERGIZE and friendly_gain and misc == POWER_RAGE:
+            rage += amount / RAGE_UNITS
+        if trigger and trigger != spell and (effect in TRIGGER_EFFECTS or aura in TRIGGER_AURAS):
+            more_mana, more_rage, found = proc_effect_parts(spells, durations, trigger, weights, depth + 1)
+            mana += more_mana
+            rage += more_rage
+            resistances += found
+    return mana, rage, resistances
+
+
+def tooltip_cooldown(text):
+    match = TOOLTIP_COOLDOWN.search(text or '')
+    if not match:
+        return 0.0
+    if match.group(3):
+        return float(match.group(3))
+    return float(match.group(1)) * (60.0 if match.group(2).lower() == 'min' else 1.0)
+
+
+def proc_effect_points(item, spells, durations, spell_procs, weights):
+    sources = [(spell, rate, spell, True)
+               for spell, rate in itertools.zip_longest(item.proc_spells, item.proc_rates, fillvalue=0.0) if spell]
+    for spell in equip_effects(item):
+        sources.extend((spell, 0.0, trigger, False)
+                       for _, aura, trigger in spells.effects(spell) if aura in PROC_AURAS and trigger)
+    rage_override = weights.proc_rage_overrides.get(base_name(item, weights))
+    points = 0.0
+    for spell, rate, effect_spell, on_hit in sources:
+        mana, rage, resistances = proc_effect_parts(spells, durations, effect_spell, weights, 0 if on_hit else 1)
+        if rage and rage_override is not None:
+            rage = rage_override
+        restore = mana + rage * weights.rage_weight
+        if not restore and not resistances:
+            continue
+        chance = proc_chance(item, spell, rate, spells, spell_procs, weights, on_hit)
+        cooldown = (proc_cooldown(spell, spells, spell_procs, on_hit)
+                    or tooltip_cooldown(spells.description(spell)))
+        worth = restore / cooldown if cooldown else restore * chance
+        for value, duration in resistances:
+            uptime = proc_uptime(chance, cooldown, duration, weights) if cooldown else None
+            worth += value * (chance if uptime is None else min(chance, uptime))
+        points += worth * condition_factor(spells, spell, weights)
+    return points if points >= MIN_PROC_EFFECT_POINTS else 0.0
 
 
 def proc_equivalents(procs, weights):
@@ -2126,8 +2201,10 @@ def build_rows(items, weights, curves, context):
         if item.entry in professions and priced_by != 'given':
             priced_by = 'profession'
         text_points = effect_text_points(item, spells, weights)
-        if points + text_points > 0:
-            fixed += ((weights.on_use_stat, points + text_points),)
+        effect_points = (0.0 if priced_by == 'profession'
+                         else proc_effect_points(item, spells, durations, spell_procs, weights))
+        if points + text_points + effect_points > 0:
+            fixed += ((weights.on_use_stat, points + text_points + effect_points),)
         factor, count = stat_count_factor(item, spells, weights.for_item(item))
         result = rebalance(item, rule, curves, weights, group=group, budget_factor=factor,
                            damage_procs=damage_procs(item, spells, priced_by),
@@ -2140,6 +2217,8 @@ def build_rows(items, weights, curves, context):
             result.flags.append('stat_count:%d' % count)
         if text_points:
             result.flags.append('effect_cost:%g' % text_points)
+        if effect_points:
+            result.flags.append('proc_effect:%g' % round(effect_points, 2))
         if priced_by == 'profession':
             result.flags.append('profession_free')
         elif priced_by:
@@ -2176,8 +2255,9 @@ def mark_retyped(rows):
 def effect_text_points(item, spells, weights):
     texts = [(spells.description(spell) or '').lower()
              for spell in tuple(item.use_spells) + equip_effects(item) + tuple(item.proc_spells)]
-    return sum(points for text, points, slots in weights.effect_text_costs
-               if (not slots or item.inventory_type in slots) and any(text in found for found in texts))
+    return weights.effect_item_costs.get(base_name(item, weights), 0.0) + sum(
+        points for text, points, slots in weights.effect_text_costs
+        if (not slots or item.inventory_type in slots) and any(text in found for found in texts))
 
 
 def uncounted_effect(spells, spell, weights):

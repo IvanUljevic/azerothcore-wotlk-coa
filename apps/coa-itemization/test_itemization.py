@@ -1346,6 +1346,17 @@ class StatProcTests(unittest.TestCase):
             224: {'duration': 7, 'effects': [(6, 13, 0, 50, 4)]},
             225: {'effects': [(6, 23, 224, 0, 0)]},
             226: {'effects': [(6, 15, 0, 20, 0)]},
+            250: {'chance': 5, 'effects': [(6, 42, 251, 0, 0)]},
+            251: {'effects': [(30, 0, 0, 500, 0)]},
+            252: {'chance': 10, 'effects': [(6, 42, 253, 0, 0)]},
+            253: {'duration': 7, 'effects': [(6, 22, 0, 65, 4), (6, 22, 0, 100, 1)]},
+            254: {'duration': 7, 'effects': [(6, 344, 0, 24, 0)]},
+            255: {'chance': 100, 'effects': [(6, 42, 254, 0, 0)]},
+            256: {'chance': 100, 'text': 'Taking damage when below 35% health grants resistance.',
+                  'effects': [(6, 42, 253, 0, 0)]},
+            257: {'chance': 100, 'text': 'Restores mana or rage; cannot occur more than once every 10 seconds.',
+                  'effects': [(6, 42, 258, 0, 0)]},
+            258: {'effects': [(30, 0, 0, 150, 0), (30, 0, 0, 200, 1)]},
         })
         write_dbc(self.root / 'SpellDuration.dbc', [(7, 15000, 0, 15000), (8, 3000, 0, 3000)], 4)
         self.spells = itemization.SpellEffects(self.root / 'Spell.dbc')
@@ -1503,9 +1514,74 @@ class StatProcTests(unittest.TestCase):
         self.assertAlmostEqual(
             itemization.stat_procs(source_item, self.spells, self.durations, {}, self.weights)[0].chance, 0.05)
 
+    def test_proc_mana_restore_costs_value_times_weight_times_chance(self):
+        points = itemization.proc_effect_points(item(equip_spells=(250,)), self.spells, self.durations, {},
+                                                self.weights)
+        self.assertAlmostEqual(points, 500 * self.weights.stats[0] * 0.05)
+
+    def test_proc_resistance_costs_magic_resistance_times_chance_without_armor(self):
+        points = itemization.proc_effect_points(item(equip_spells=(252,)), self.spells, self.durations, {},
+                                                self.weights)
+        self.assertAlmostEqual(points, 65 * self.weights.on_use_resistance_weight * 0.1)
+
+    def test_proc_effect_keeps_the_health_threshold_factor(self):
+        points = itemization.proc_effect_points(item(equip_spells=(256,)), self.spells, self.durations, {},
+                                                self.weights)
+        self.assertAlmostEqual(points, 65 * self.weights.on_use_resistance_weight
+                               * self.weights.health_threshold_factor)
+
+    def test_instant_restore_with_a_cooldown_costs_value_over_cooldown(self):
+        points = itemization.proc_effect_points(item(equip_spells=(257,)), self.spells, self.durations, {},
+                                                self.weights)
+        self.assertAlmostEqual(points, (150 * self.weights.stats[0] + 20 * self.weights.rage_weight) / 10)
+
+    def test_named_item_rage_override_replaces_the_data_rage(self):
+        reaper = item(name='Spinal Reaper', equip_spells=(257,))
+        self.weights.proc_rage_overrides = {'Spinal Reaper': 10.0}
+        points = itemization.proc_effect_points(reaper, self.spells, self.durations, {}, self.weights)
+        self.assertAlmostEqual(points, (150 * self.weights.stats[0] + 10 * self.weights.rage_weight) / 10)
+        self.assertEqual(Weights.load().proc_rage_overrides, {'Spinal Reaper': 10.0})
+
+    def test_proc_resistance_is_capped_by_its_cooldown_uptime(self):
+        source = item(equip_spells=(256,))
+        points = itemization.proc_effect_points(source, self.spells, self.durations, {256: (0.0, 0.0, 120000)},
+                                                self.weights)
+        uptime = 15.0 / (120.0 + 1.5)
+        self.assertAlmostEqual(points, 65 * self.weights.on_use_resistance_weight * uptime
+                               * self.weights.health_threshold_factor)
+        moltenflow = itemization.proc_effect_points(item(equip_spells=(252,)), self.spells, self.durations,
+                                                    {252: (0.0, 0.0, 30000)}, self.weights)
+        self.assertAlmostEqual(moltenflow, 65 * self.weights.on_use_resistance_weight * 0.1)
+
+    def test_tooltip_cooldowns(self):
+        self.assertEqual(itemization.tooltip_cooldown('cannot occur more than once every 10 seconds.'), 10.0)
+        self.assertEqual(itemization.tooltip_cooldown('This can only occur once every 2 minutes.'), 120.0)
+        self.assertEqual(itemization.tooltip_cooldown('for 10 seconds. (30sec. internal cooldown)'), 30.0)
+        self.assertEqual(itemization.tooltip_cooldown('Restores 500 mana.'), 0.0)
+
+    def test_proc_effect_below_the_noise_floor_is_dropped(self):
+        self.weights.stats = {**self.weights.stats, 0: 0.0001}
+        points = itemization.proc_effect_points(item(equip_spells=(250,)), self.spells, self.durations, {},
+                                                self.weights)
+        self.assertEqual(points, 0.0)
+
+    def test_ascension_attack_power_buff_is_priced_only_when_named(self):
+        source = item(equip_spells=(255,))
+        self.assertEqual(itemization.stat_procs(source, self.spells, self.durations, {}, self.weights), ())
+        self.weights.stat_proc_overrides = {254: {'uptime': 0.1626, 'ascension_attack_power': 1.0}}
+        procs = itemization.stat_procs(source, self.spells, self.durations, {}, self.weights)
+        self.assertEqual([(proc.buff, proc.stats, proc.uptime) for proc in procs], [(254, ((38, 24.0),), 0.1626)])
+
+    def test_named_item_effect_cost(self):
+        weights = Weights.load()
+        leggings = item(name='Emberweave Leggings')
+        self.assertEqual(itemization.effect_text_points(leggings, self.spells, weights), 5.0)
+        self.assertEqual(itemization.effect_text_points(item(), self.spells, weights), 0.0)
+
     def test_weights_file_overrides(self):
         weights = Weights.load()
-        self.assertEqual(weights.stat_proc_overrides[316559], {'uptime': 0.25})
+        self.assertEqual(weights.stat_proc_overrides[316559], {'uptime': 0.0328})
+        self.assertEqual(weights.stat_proc_overrides[312422], {'uptime': 0.1626, 'ascension_attack_power': 1.0})
         self.assertEqual(weights.stat_proc_overrides[317372], {'factor': 0.15})
         self.assertEqual(weights.stat_proc_overrides[304239], {'chance_factor': 0.05})
         self.assertEqual(weights.stat_proc_overrides[202095], {'ppm': 0.5})

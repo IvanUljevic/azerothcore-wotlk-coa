@@ -277,9 +277,24 @@ roundings within `variance` (5%) of the target and the ratio limit come first, t
 limit closest to the target (flag `proc_cut`). Their Bloodforged copies follow through the copy rule.
 
 `stat_proc_overrides` adjust named proc or buff spells, for behaviour the data cannot show: `points` (the whole
-proc is worth this many budget points; Tide Weaver Shell 1), `uptime` (fixed share,
-Lens of Questionable Visions' 25% secondary proc), `factor` (Overwatch Longrifle works only beyond 30 yards, 15%),
-`chance_factor` (Sentinel Sharpshooter procs on a miss, about 5% of attacks) and `ppm` (Trigdy's Pistol, 0.5 PPM).
+proc is worth this many budget points; Tide Weaver Shell 1), `uptime` (fixed share;
+Lens of Questionable Visions' secondary buff fires only on the lens's own use, 25% of uses: 0.25 x 12 s / (90 s +
+1.5 s) = 0.0328), `factor` (Overwatch Longrifle works only beyond 30 yards, 15%),
+`chance_factor` (Sentinel Sharpshooter procs on a miss, about 5% of attacks), `ppm` (Trigdy's Pistol, 0.5 PPM) and
+`ascension_attack_power` (the buff's Ascension attack power aura 344 counts as attack power). Aion of Desolation's
+attack power buff comes only from the scythe's own use (10 s per enemy hit, 60 s cooldown): `uptime` 10 / 61.5 =
+0.1626 for one enemy, on every rank.
+
+Proc mana and rage restores and magic resistance buffs are priced as `value x weight x proc chance` (Mana 0.07,
+`rage_weight` 1.0 per rage point, stored rage / 10, resistance `on_use.resistance_weight` 1.0), with the conditional
+factors above, and count as On-use Effect points (flag `proc_effect`; Manastorm Leggings 500 x 0.07 x 5% = 1.75,
+Moltenflow Tome 65 x 1 x 10% = 6.5). The proc's cooldown is the `spell_proc` `Cooldown`, else the tooltip's "once every
+N sec/min" or "(N sec. internal cooldown)". An instant restore with a cooldown costs `value x weight / cooldown`
+instead. `proc_rage_overrides` sets the rage per proc for named items (Spinal Reaper 10 on every rank, data 20-25:
+(150 x 0.07 + 10 x 1) / 10 s = 2.05). A resistance buff with a cooldown takes the lower of its
+chance and its stat-proc uptime (Fragment of K'aresh: 45 x 10 / 121.5 x 0.55 = 2.04; Moltenflow keeps 10%). Armor in
+those buffs and values below 0.05 are not priced. `effect_item_costs` gives named items a fixed effect cost in the same points
+(Emberweave Leggings 5: 2 per 1% fire damage x 3 stacks, -1 for the self-damage).
 
 The duration comes from `SpellDuration.dbc`. Pass the `spell_proc` export with `--spell-procs`; without it, equip
 procs have no internal cooldown. A proc with no chance or duration is flagged `stat_proc_unpriced` and left out of the

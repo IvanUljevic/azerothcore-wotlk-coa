@@ -79,6 +79,9 @@
   "proc_debuff_stat": 1001,
   "stat_count_exempt": ["Living Blood Gem"],
   "stat_count_skip_use_slots": [12],
+  "rage_weight": 1.0,
+  "proc_rage_overrides": {"Spinal Reaper": 10},
+  "effect_item_costs": {"Emberweave Leggings": 5},
   "effect_text_costs": [{"text": "stealth detection", "points": 9, "inventory_types": [12]}],
   "stat_count_budget": {"1": 0.73, "2": 0.88, "3": 0.96, "4": 1.0, "5": 1.01, "6": 1.02, "7": 1.035, "8": 1.045},
   "enemy_stat_debuff_factor": 0.2,
@@ -306,7 +309,9 @@
   },
   "stat_proc_overrides": [
     {"item": "Tide Weaver Shell", "spells": [313874, 317874, 321874], "points": 1},
-    {"item": "Lens of Questionable Visions", "spells": [312559, 316559, 320559], "uptime": 0.25},
+    {"item": "Lens of Questionable Visions", "spells": [312559, 316559, 320559], "uptime": 0.0328},
+    {"item": "Aion of Desolation", "spells": [201143, 312422, 316422, 320422], "uptime": 0.1626,
+     "ascension_attack_power": true},
     {"item": "Overwatch Longrifle", "spells": [313372, 317372, 321372], "factor": 0.15},
     {"item": "Sentinel Sharpshooter", "spells": [304239, 313431, 317431, 321431], "chance_factor": 0.05},
     {"item": "Trigdy's Pistol", "spells": [202095, 312636, 316636, 320636], "ppm": 0.5}
